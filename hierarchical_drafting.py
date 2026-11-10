@@ -5,6 +5,9 @@ import json
 import re
 from pathlib import Path
 
+from draft_execution import ordered_drafts, draft_workers
+from requirement_execution import timed_stage
+
 from document_parse import write_json
 from paper_plan import object_schema
 from review_response import checked_review
@@ -52,12 +55,15 @@ def run_hierarchical(engine, folder, research, plan, contexts, catalog, progress
         clean_part, compose_parts, validate_body, index_paragraphs, review_schema)
     from paper_context import part_context
     from writing_length import POLICY as LENGTH_POLICY, narrative_chars
-    from writing_policy import composition_issues, COMPOSITION_CODES, refresh_editorial_policy
+    from writing_policy import composition_issues, COMPOSITION_CODES, refresh_editorial_policy, refresh_writing_policy
 
+    draft_workers()  # Reject an invalid setting before any model request.
+    run_progress = progress
     folder = Path(folder)
-    # Editing-policy updates affect parent checkpoints only. Saved leaf inputs,
-    # planning bindings and their allocated budgets stay byte-for-byte reusable.
+    # Current writing rules apply on resume, while editing-only changes still
+    # reuse leaf checkpoints. Saved planning/evidence files remain untouched.
     contexts = copy.deepcopy(contexts)
+    refresh_writing_policy(contexts, plan)
     refresh_editorial_policy(contexts)
     if only_section is not None and only_section not in plan["generation_order"]:
         raise ValueError("생성 가능한 절을 작성 계획에서 선택해주세요.")
@@ -134,7 +140,16 @@ def run_hierarchical(engine, folder, research, plan, contexts, catalog, progress
             bodies[sid] = body
         return normalized, bodies
 
-    def stage(name, level, packets, review_plan, system, inputs, single=False, children_reviews=None):
+    def commit_record(stage_row, warning_row):
+        if warning_row is not None:
+            warning_stages.append(warning_row)
+        stages.append(stage_row)
+        write_json(summary_folder / "review-warnings.json", warning_summary())
+        write_json(summary_folder / "workflow.json", {"version": VERSION, "stages": stages})
+
+    def stage(name, level, packets, review_plan, system, inputs, single=False, children_reviews=None,
+              record_sink=None, stage_progress=None):
+        progress = stage_progress if record_sink is not None else run_progress
         children_reviews = children_reviews or {}
         local_research = scoped_research(packets)
         local_catalog = {g["id"]: g for p in packets.values() for g in p["reference_guides"]}
@@ -195,22 +210,25 @@ def run_hierarchical(engine, folder, research, plan, contexts, catalog, progress
         def record(report, bodies):
             warnings = report.get("content_warnings", []) if level == "subsection" else [
                 i for i in report.get("editorial_warnings", []) if i.get("stage") == name]
+            warning_row = None
             if warnings:
                 from bounded_drafting import cited_ids
                 evidence_ids = {key for body in bodies.values() for key in cited_ids(body)}
                 evidence_ids.update(key for issue in warnings for key in issue.get("evidence_ids", []))
-                warning_stages.append({"stage": name, "level": level, "heading": heading,
+                warning_row = {"stage": name, "level": level, "heading": heading,
                     "warnings": copy.deepcopy(warnings), "review_path": str(root / "reviews.json"),
                     "checkpoint_path": str(approved_path),
                     "snapshot": review_diagnostics(name, review_plan, local_research, bodies, report),
                     "evidence": [copy.deepcopy(f) for f in local_research["facts"] if f["id"] in evidence_ids],
-                    "completion": report.get("content_completion" if level == "subsection" else "editorial_completion")})
-            write_json(summary_folder / "review-warnings.json", warning_summary())
-            stages.append({"id": name, "level": level, "approved": True,
+                    "completion": report.get("content_completion" if level == "subsection" else "editorial_completion")}
+            stage_row = {"id": name, "level": level, "approved": True,
                            "content_status": report.get("content_status"),
                            "warning_count": len(warnings),
-                           "input_fingerprint": identity, "review_path": str(root / "reviews.json")})
-            write_json(summary_folder / "workflow.json", {"version": VERSION, "stages": stages})
+                           "input_fingerprint": identity, "review_path": str(root / "reviews.json")}
+            if record_sink is None:
+                commit_record(stage_row, warning_row)
+            else:
+                record_sink.append((stage_row, warning_row))
             if progress:
                 status = "경고를 남기고 완료" if warnings else "검토 완료"
                 progress(20 + int(65 * len(stages) / total), f"{label} {status} · {heading}")
@@ -304,7 +322,8 @@ def run_hierarchical(engine, folder, research, plan, contexts, catalog, progress
             write_json(revalidation_path, revalidation)
             if approved_path.is_file():
                 approved_path.unlink()
-            write_json(summary_folder / "workflow.json", {"version": VERSION, "stages": stages})
+            if record_sink is None:
+                write_json(summary_folder / "workflow.json", {"version": VERSION, "stages": stages})
             reviews.append({"event": "checkpoint_revalidation", **revalidation, "feedback": feedback})
             write_json(root / "reviews.json", reviews)
             if progress:
@@ -444,19 +463,32 @@ def run_hierarchical(engine, folder, research, plan, contexts, catalog, progress
     for sid in order:
         packet = contexts["sections"][sid]
         children, child_reviews = {}, {}
-        for key, child_packet in contexts["subsections"][sid].items():
-            value, _, child_review, _ = stage(f"subsection-{sid}-{key}", "subsection", {sid: child_packet},
+        def write_child(job, notify):
+            key, child_packet = job
+            records = []
+            result = stage(f"subsection-{sid}-{key}", "subsection", {sid: child_packet},
                 scoped_plan(child_packet["section_plan"]), WRITER + "\n" + LEAF + child_packet.get("writing_guidance", ""),
-                child_packet, single=True)
-            children[key] = value[sid]["parts"]["p0"]
-            child_reviews[key] = child_review
-            if child_packet.get("writing_budget"):
-                target = child_packet["writing_budget"]["target_chars"]
-                actual = narrative_chars(children[key])
-                length_rows.append({"section_id": sid, "part": key,
-                    "heading": child_packet["target_heading"], "target_chars": target,
-                    "draft_chars": actual, "over_target": actual > target})
-                length_report()
+                child_packet, single=True, record_sink=records, stage_progress=notify)
+            return key, child_packet, result, records
+
+        with timed_stage(summary_folder, f"subsections-{sid}", draft_workers()):
+            jobs = ordered_drafts(write_child, contexts["subsections"][sid].items(), progress)
+            try:
+                for key, child_packet, result, records in jobs:
+                    value, _, child_review, _ = result
+                    for record in records:
+                        commit_record(*record)
+                    children[key] = value[sid]["parts"]["p0"]
+                    child_reviews[key] = child_review
+                    if child_packet.get("writing_budget"):
+                        target = child_packet["writing_budget"]["target_chars"]
+                        actual = narrative_chars(children[key])
+                        length_rows.append({"section_id": sid, "part": key,
+                            "heading": child_packet["target_heading"], "target_chars": target,
+                            "draft_chars": actual, "over_target": actual > target})
+                        length_report()
+            finally:
+                jobs.close()
         drafts[sid] = compose_parts({"parts": children}, packet)
         value, _, section_review, _ = stage(f"section-{sid}", "section", {sid: packet}, scoped_plan(by_id[sid]),
             SECTION, {**packet, "child_parts": children}, single=True, children_reviews=child_reviews)

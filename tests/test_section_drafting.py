@@ -23,7 +23,11 @@ class SectionDraftingTests(unittest.TestCase):
             result = run_saved_section(engine, folder, "s1")
             stages = [(s, k) for s, k, p in client.events if "workflow_stage" in p]
             expected = ["subsection-s1-p0", "subsection-s1-p1", "section-s1"]
-            self.assertEqual(stages, [(s, k) for s in expected for k in ("generate", "review")])
+            self.assertCountEqual(stages, [(s, k) for s in expected for k in ("generate", "review")])
+            for stage in expected:
+                self.assertLess(stages.index((stage, "generate")), stages.index((stage, "review")))
+            for child in expected[:-1]:
+                self.assertLess(stages.index((child, "review")), stages.index(("section-s1", "generate")))
             self.assertEqual([s["id"] for s in result["workflow"]["stages"]], expected)
             self.assertEqual(result["scope"], "section")
             self.assertEqual(result["writing_length"]["scope"], "section")
@@ -116,6 +120,44 @@ class SectionDraftingTests(unittest.TestCase):
             audit = json.loads((folder / "workflow/section-s1/generate-0-editing-input.json").read_text(encoding="utf-8"))
             self.assertEqual(audit["editing_policies"]["s1"]["version"], "editing-only-test")
             self.assertIn("editing_targets", audit)
+
+    def test_current_writer_rules_and_caps_refresh_saved_section_without_replanning(self):
+        from writing_policy import attach_policy, load_policy
+        from writing_length import apply_length_targets
+        from paper_context import build_contexts
+        with TemporaryDirectory() as tmp:
+            client, calls = Client(), []
+            def respond(system, packet, schema, path):
+                calls.append((system, copy.deepcopy(packet), schema))
+                return client(system, packet, schema, path)
+            engine = PlannedPaper(tmp, respond)
+            old = load_policy()
+            old.update(version="older-writing-policy", max_subsection_chars=2000, max_section_chars=6000)
+            old["writing"] = [rule for rule in old["writing"] if "화살표" not in rule]
+            with patch("writing_policy.load_policy", return_value=old):
+                full = engine.run(research(), writing_target_chars=30000)
+            folder = Path(full["run_dir"])
+            preserved = [folder / "plan.json", folder / "composition-policy.json", folder / "draft.md",
+                         *list((folder / "contexts").rglob("*.json"))]
+            before = {path: path.read_bytes() for path in preserved}
+            client.events.clear()
+            calls.clear()
+            result = run_saved_section(engine, folder, "s1")
+            self.assertTrue(any(stage.startswith("subsection-s1-") for stage, _, _ in client.events))
+            self.assertTrue(all(stage.startswith(("subsection-s1-", "section-s1")) for stage, _, _ in client.events))
+            writers = [(system, packet) for system, packet, schema in calls if "parts" in schema["properties"]]
+            self.assertTrue(writers)
+            expected = build_contexts(full["plan"], research(), {})
+            attach_policy(expected, load_policy())
+            apply_length_targets(full["plan"], expected, 30000)
+            targets = [child["writing_budget"]["target_chars"] for child in expected["subsections"]["s1"].values()]
+            self.assertEqual([row["target_chars"] for row in result["writing_length"]["subsections"]], targets)
+            self.assertTrue(all("화살표" in system and packet["writing_budget"]["max_chars"] == 3000
+                                for system, packet in writers))
+            self.assertEqual(before, {path: path.read_bytes() for path in preserved})
+            client.events.clear()
+            run_saved_section(engine, folder, "s1")
+            self.assertEqual(client.events, [])
 
 
 if __name__ == "__main__":

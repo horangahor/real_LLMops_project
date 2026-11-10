@@ -125,7 +125,15 @@ class HierarchicalDraftingTests(unittest.TestCase):
             stages = ["subsection-s0-p0", "section-s0", "subsection-s1-p0", "subsection-s1-p1",
                       "section-s1", "subsection-s2-p0", "section-s2", "paper"]
             actual = [(s, kind) for s, kind, p in client.events if "workflow_stage" in p]
-            self.assertEqual(actual, [(s, kind) for s in stages for kind in ("generate", "review")])
+            self.assertCountEqual(actual, [(s, kind) for s in stages for kind in ("generate", "review")])
+            for stage in stages:
+                self.assertLess(actual.index((stage, "generate")), actual.index((stage, "review")))
+            for sid in ("s0", "s1", "s2"):
+                for stage in stages:
+                    if stage.startswith(f"subsection-{sid}-"):
+                        self.assertLess(actual.index((stage, "review")), actual.index((f"section-{sid}", "generate")))
+                self.assertLess(actual.index((f"section-{sid}", "review")), actual.index(("paper", "generate")))
+            self.assertEqual([s["id"] for s in result["workflow"]["stages"]], stages)
             leaf_inputs = {s: p for s, kind, p in client.events if s.startswith("subsection") and kind == "generate"}
             self.assertEqual([f["id"] for f in leaf_inputs["subsection-s1-p0"]["facts"]], ["F1"])
             self.assertEqual([f["id"] for f in leaf_inputs["subsection-s1-p1"]["facts"]], ["F2"])

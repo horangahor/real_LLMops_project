@@ -56,6 +56,10 @@ def apply_length_targets(plan, contexts, target):
     rows = []
     for section, share in zip(sections, shares):
         sid = section["id"]
+        # A saved-section run still receives its share of the whole paper,
+        # rather than allocating the paper's entire target to one section.
+        if sid not in contexts["sections"]:
+            continue
         meta = contexts.get("composition_policy", {})
         ratio = meta.get("length_tolerance_ratio", 1.25)
         section_max = meta.get("max_section_chars", 0)

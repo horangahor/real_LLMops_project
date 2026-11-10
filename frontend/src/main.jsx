@@ -145,7 +145,7 @@ function App() {
 
 function SectionWorkbench({ plan, runId, sectionResult, disabled, onRun, onOpen, onExport }) {
   return <><h3 className="plan-title">{plan.title}</h3>
-    <div className="section-flow"><Layers3 size={17} /><div><strong>선택한 절만 완성하기</strong><p>해당 소절 작성·검토 → 소절들을 엮는 1차 편집자 → 절 편집 검토까지 실행합니다. 저장된 계획의 근거·분량과 현재 공통 편집 규칙을 사용하며, 다른 절과 전체 2차 편집은 실행하지 않습니다.</p></div></div>
+    <div className="section-flow"><Layers3 size={17} /><div><strong>선택한 절만 완성하기</strong><p>해당 소절 작성·검토 → 소절들을 엮는 1차 편집자 → 절 편집 검토까지 실행합니다. 저장된 계획·근거와 전체 목표 분량을 유지하고, 현재 공통 작성·편집 규칙과 분량 상한을 적용합니다. 다른 절과 전체 2차 편집은 실행하지 않습니다.</p></div></div>
     {plan.sections.map((s, i) => <section className="section-card" key={s.id}>
       <div className="section-card-head"><span className="section-number">{String(i + 1).padStart(2, '0')}</span><h3>{s.title}</h3><span className="pill">{s.role}</span></div>
       <p>{s.purpose}</p><div className="plan-parts">{s.subsections.map((part, j) => <div key={j}><span>{i + 1}.{j + 1}</span>{typeof part === 'string' ? part : part.title || part.heading}</div>)}</div>

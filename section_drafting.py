@@ -33,8 +33,8 @@ def load_section_inputs(folder, section_id):
         raise ValueError("작성 계획에서 생성 가능한 절을 선택해주세요.")
     section = next(s for s in plan["sections"] if s["id"] == section_id)
     research = normalize_research(read(folder / "research.json"))
-    # Use this plan's frozen tables, leaf prompts and budget shares. Parent
-    # editors receive current common editing rules in run_hierarchical.
+    # Validate frozen inputs first. run_hierarchical applies current writing
+    # and editing rules, retaining the saved paper target and planning bindings.
     # No extraction/planning agent is called.
     publication = read(folder / "publication-table-input.json")
     writing_research = {**research, "tables": publication["tables"]}

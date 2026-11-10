@@ -2,6 +2,7 @@
 
 import copy
 import json
+from pathlib import Path
 
 from bounded_drafting import cited_ids, evidence_groups, pack_groups
 from document_parse import write_json
@@ -43,6 +44,21 @@ def _issue_schema(paragraphs, facts):
         "reason": {"type": "string"}, "evidence_ids": evidence})}})
 
 
+def checked_issues(raw, paragraphs, facts):
+    if not isinstance(raw, dict) or set(raw) != {"issues"} or not isinstance(raw["issues"], list):
+        raise ValueError("분할 검토 issues 형식이 잘못됐습니다.")
+    for issue in raw["issues"]:
+        if (not isinstance(issue, dict) or set(issue) != {"section_id", "severity", "paragraph_id", "reason", "evidence_ids"}
+                or issue["paragraph_id"] not in paragraphs
+                or issue["section_id"] != paragraphs[issue["paragraph_id"]]["section_id"]
+                or issue["severity"] not in ("error", "warning")
+                or not isinstance(issue["reason"], str) or not issue["reason"].strip()
+                or not isinstance(issue["evidence_ids"], list)
+                or not all(isinstance(key, str) and key in facts for key in issue["evidence_ids"])):
+            raise ValueError("분할 검토의 장·문단·근거 연결이 잘못됐습니다.")
+    return raw["issues"]
+
+
 def _issues_call(engine, folder, name, system, packet, paragraphs, facts):
     schema = _issue_schema(paragraphs, facts)
     error = None
@@ -51,18 +67,7 @@ def _issues_call(engine, folder, name, system, packet, paragraphs, facts):
             "instruction": "같은 본문을 검토하되 허용된 문단·장·근거 ID만 사용해 issues 전체를 보정한다."}
         raw = call_bounded(engine, folder, name + ("-correction" if attempt else ""), system, request, schema, source_protocol=False)
         try:
-            if not isinstance(raw, dict) or set(raw) != {"issues"} or not isinstance(raw["issues"], list):
-                raise ValueError("분할 검토 issues 형식이 잘못됐습니다.")
-            for issue in raw["issues"]:
-                if (not isinstance(issue, dict) or set(issue) != {"section_id", "severity", "paragraph_id", "reason", "evidence_ids"}
-                        or issue["paragraph_id"] not in paragraphs
-                        or issue["section_id"] != paragraphs[issue["paragraph_id"]]["section_id"]
-                        or issue["severity"] not in ("error", "warning")
-                        or not isinstance(issue["reason"], str) or not issue["reason"].strip()
-                        or not isinstance(issue["evidence_ids"], list)
-                        or not all(isinstance(key, str) and key in facts for key in issue["evidence_ids"])):
-                    raise ValueError("분할 검토의 장·문단·근거 연결이 잘못됐습니다.")
-            return raw["issues"]
+            return checked_issues(raw, paragraphs, facts)
         except (ValueError, KeyError, TypeError) as exc:
             error = {"response": raw, "validation_error": str(exc)}
             write_json(folder / f"{name}-invalid-{attempt}.json", error)
@@ -91,11 +96,17 @@ def usage_review_tasks(packet):
             changed = before != selected
         facts = [f for f in research["facts"] if f["id"] in selected]
         section = by_section[paragraph["section_id"]]
+        ordered = [(key, value) for key, value in paragraphs.items()
+                   if value["section_id"] == paragraph["section_id"]]
+        position = next(i for i, (key, _) in enumerate(ordered) if key == pid)
+        neighbours = {key: value for key, value in ordered[max(0, position - 1):position + 2] if key != pid}
         def make(batch):
             ids = {f["id"] for f in batch}
             return {"paper_title": research["title"], "facts": batch,
                 "human_guidance": research.get("human_guidance", []),
                 "draft_paragraphs": {pid: paragraph},
+                "neighbour_context": neighbours,
+                "context_instruction": "neighbour_context는 비교·연결 문맥이다. issues의 대상은 draft_paragraphs 안의 현재 문단뿐이다.",
                 "section": {k: section[k] for k in ("id", "title", "role", "purpose")},
                 "tables": [t for t in tables if set(t["evidence_ids"]) <= ids],
                 "evidence_usage_targets": [{"paragraph_id": pid, "section_id": paragraph["section_id"],
@@ -225,6 +236,14 @@ def review_bounded(engine, folder, name, system, packet, schema, plan, bodies):
     # A new review identity prevents replaying old source-verification failures.
     packet = approved_review_packet(packet)
     system = candidate_review_system(system) + SIMPLE_REVIEW
+    from incremental_review import (enabled, cache_key, load as load_usage, save as save_usage,
+                                    review_key, load_result, save_result)
+    use_incremental = enabled()
+    result_key = review_key(system, packet, schema, plan)
+    saved_result = load_result(folder, result_key) if use_incremental else None
+    if saved_result is not None:
+        report = checked_review(saved_result, plan, bodies)
+        return finalize_review(engine, folder, name, saved_result, report, plan, packet["research"], bodies)
     cached = cached_response(engine, folder, name, system, packet, schema)
     if cached is not NO_CACHE:
         try:
@@ -233,7 +252,21 @@ def review_bounded(engine, folder, name, system, packet, schema, plan, bodies):
             pass
         else:
             return finalize_review(engine, folder, name, cached, report, plan, packet["research"], bodies)
-    if fits_request(system, packet, schema) and fits_review_request(system, packet, schema, plan):
+    audit_tasks = None
+    reusable = {}
+    if use_incremental and (Path(folder) / "usage-review-cache").is_dir():
+        try:
+            audit_tasks = usage_review_tasks(packet)
+        except DraftingBudgetError:
+            # Keep the existing monolithic path available when it fits.
+            audit_tasks = None
+        for pid, index, request in audit_tasks or []:
+            facts = {f["id"]: f for f in request["facts"]}
+            key = cache_key(packet, pid, request, AUDIT, _issue_schema(request["draft_paragraphs"], facts))
+            saved = load_usage(folder, key, request["draft_paragraphs"], facts)
+            if saved is not None:
+                reusable[pid, index] = saved
+    if not reusable and fits_request(system, packet, schema) and fits_review_request(system, packet, schema, plan):
         try:
             raw, report = review_with_repair(engine, folder, name, system, packet, schema, plan, bodies)
         except RuntimeError as error:
@@ -251,21 +284,32 @@ def review_bounded(engine, folder, name, system, packet, schema, plan, bodies):
     from planned_paper import review_schema
     audit_issues, manifest = [], []
     covered = set()
-    for pid, index, request in usage_review_tasks(packet):
+    reused_count = 0
+    for pid, index, request in audit_tasks if audit_tasks is not None else usage_review_tasks(packet):
         facts = {f["id"]: f for f in request["facts"]}
         audit_name = f"{name}-approved-evidence-{pid}-{index}"
-        issues = _issues_call(engine, folder, audit_name, AUDIT, request, request["draft_paragraphs"], facts)
+        key = cache_key(packet, pid, request, AUDIT, _issue_schema(request["draft_paragraphs"], facts))
+        issues = reusable.get((pid, index)) if use_incremental else None
+        reused = issues is not None
+        if issues is None:
+            issues = _issues_call(engine, folder, audit_name, AUDIT, request, request["draft_paragraphs"], facts)
+            if use_incremental:
+                save_usage(folder, key, issues)
+        else:
+            reused_count += 1
         audit_issues += [{**issue, "review_stage": "evidence_usage", "review_request": audit_name} for issue in issues]
         targets = request["evidence_usage_targets"][0]["evidence_ids"]
         covered.update((pid, key) for key in targets)
         manifest.append({"name": audit_name, "paragraph_id": pid, "target_evidence_ids": targets,
-                         "context_evidence_ids": list(facts), "issue_count": len(issues)})
+                         "context_evidence_ids": list(facts), "issue_count": len(issues),
+                         "reused": reused, "review_input_fingerprint": key})
     expected = {(pid, key) for pid, p in packet["draft_paragraphs"].items() for key in cited_ids(p["text"])}
     if covered != expected:
         raise ValueError("분할 근거 사용 검토에서 인용 근거가 누락·추가됐습니다.")
     summary = {"checked_paragraph_ids": list(packet["draft_paragraphs"]),
                "checked_evidence_ids": sorted({key for _, key in covered}), "issue_count": len(audit_issues),
-               "blocking_paragraph_ids": list(dict.fromkeys(i["paragraph_id"] for i in audit_issues if i["severity"] == "error"))}
+               "blocking_paragraph_ids": list(dict.fromkeys(i["paragraph_id"] for i in audit_issues if i["severity"] == "error")),
+               "reused_batches": reused_count, "reviewed_batches": len(manifest) - reused_count}
     write_json(folder / f"{name}-evidence-usage.json", {"batches": manifest, "summary": summary, "issues": audit_issues})
     tasks = coverage_tasks(packet, summary)
     combined = {"checks": [], "reference_checks": [], "issues": list(audit_issues)}
@@ -280,7 +324,7 @@ def review_bounded(engine, folder, name, system, packet, schema, plan, bodies):
         raw["issues"] = [{**issue, "review_stage": "content_coverage"} for issue in raw["issues"]]
         for key in ("checks", "reference_checks", "issues"):
             combined[key].extend(raw[key])
-    if len(tasks) > 1:
+    if len(tasks) > 1 or reused_count:
         for index, request, facts in _coherence_tasks(packet):
             combined["issues"] += [{**issue, "review_stage": "coherence"} for issue in _issues_call(
                 engine, folder, f"{name}-coherence-{index}", COHERENCE, request, request["draft_paragraphs"], facts)]
@@ -291,6 +335,8 @@ def review_bounded(engine, folder, name, system, packet, schema, plan, bodies):
                                  "coverage_batches": [label for label, _ in tasks]}
     combined, report = finalize_review(engine, folder, name, combined, checked_review(combined, plan, bodies),
                                        plan, packet["research"], bodies)
+    if use_incremental:
+        save_result(folder, result_key, combined)
     write_json(folder / f"{name}-split-review.json", {"raw_review": combined, "review": report})
     return combined, report
 

@@ -19,9 +19,9 @@ class ReadabilityLimitTests(unittest.TestCase):
         attach_policy(contexts, load_policy())
         report = apply_length_targets(value, contexts, 30000)
         self.assertLess(report["allocated_target_chars"], report["paper_target_chars"])
-        self.assertTrue(all(row["target_chars"] <= 1600 and row["max_chars"] == 2000 for row in report["subsections"]))
+        self.assertTrue(all(row["target_chars"] <= 2400 and row["max_chars"] == 3000 for row in report["subsections"]))
         for packet in contexts["sections"].values():
-            self.assertLessEqual(sum(a["writing_budget"]["target_chars"] for a in packet["subsection_assignments"].values()), 4800)
+            self.assertLessEqual(sum(a["writing_budget"]["target_chars"] for a in packet["subsection_assignments"].values()), 6400)
         self.assertEqual(data, original)
 
     def test_absolute_subsection_and_section_caps_work_even_with_loose_relative_tolerance(self):

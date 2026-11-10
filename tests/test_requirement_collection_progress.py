@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +13,12 @@ from test_evidence_requirements import raw_fact
 
 
 class CollectionProgressTests(unittest.TestCase):
+    def setUp(self):
+        # Keep explicit coverage for the unchanged legacy resume contract.
+        settings = patch.dict(os.environ, REQUIREMENT_COLLECTION_PROTOCOL="legacy", REQUIREMENT_WORKERS="1")
+        settings.start()
+        self.addCleanup(settings.stop)
+
     def setup_collection(self, root):
         pdf = root / "journal.pdf"
         pdf.write_bytes(b"offline journal fixture")

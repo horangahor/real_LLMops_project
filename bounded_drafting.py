@@ -403,9 +403,11 @@ def generate_bounded(engine, folder, name, system, packet, schema, packets, sing
             pass  # Other format errors retain the existing outer repair path.
         return response
     tasks = generation_fragments(system, packet, packets)
+    from paragraph_batches import replace_tasks
+    replacements = replace_tasks(engine, folder, name, system, tasks)
     result = {key: {"parts": {}} for key in packets}
     manifest, warnings = [], []
-    for sid, key, index, request, fragment_schema in tasks:
+    for task_index, (sid, key, index, request, fragment_schema) in enumerate(tasks):
         if fragment_schema is None:
             result[sid]["parts"].setdefault(key, []).append(request["passthrough"])
             manifest.append({"section_id": sid, "part": key, "batch": index, "preserved_connecting_text": True})
@@ -413,7 +415,8 @@ def generate_bounded(engine, folder, name, system, packet, schema, packets, sing
         if request.get("fragment", {}).get("operation") == "revise_paragraph":
             from paragraph_revision import replace_paragraph, POLICY as REPLACEMENT_POLICY
             fragment_name = f"{name}-split-{sid}-{key}-{index}"
-            body, warning = replace_paragraph(engine, folder, fragment_name, system, request)
+            body, warning = (replacements[task_index] if task_index in replacements else
+                             replace_paragraph(engine, folder, fragment_name, system, request))
             result[sid]["parts"].setdefault(key, []).append(body)
             if warning:
                 warnings.append(warning)

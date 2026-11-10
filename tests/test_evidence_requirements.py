@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -210,7 +211,8 @@ class RequirementTests(unittest.TestCase):
             raise AssertionError("Unexpected call " + str(path))
         engine = PlannedPaper(root, client=client)
         engine.call = lambda folder, name, system, packet, schema, **kwargs: client(system, packet, schema, Path(folder) / name)
-        with patch("requirement_extraction.load_complete_sources", return_value=source):
+        with patch("requirement_extraction.load_complete_sources", return_value=source), \
+                patch.dict(os.environ, REQUIREMENT_COLLECTION_PROTOCOL="legacy"):
             result = extract_requirement_evidence(pdf, engine, req)
         return result, pdf, req, calls
 

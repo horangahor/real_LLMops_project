@@ -51,6 +51,35 @@ def refresh_editorial_policy(contexts, policy=None):
             "version", "max_paragraph_chars", "max_subsection_chars", "max_section_chars")}
 
 
+def refresh_writing_policy(contexts, plan, policy=None):
+    """Apply current writer rules to saved inputs without changing plan or evidence.
+
+    Editing-only updates keep leaf identities intact. Changed length settings
+    reuse the saved paper target and apportion against the entire plan.
+    """
+    previous = contexts.get("composition_policy")
+    if not previous:
+        return
+    policy = policy or load_policy()
+    fields = ("length_tolerance_ratio", "max_paragraph_chars", "max_subsection_chars", "max_section_chars")
+    changed_bounds = any(previous.get(key) != policy.get(key) for key in fields)
+    if not changed_bounds and previous.get("writing") == policy["writing"]:
+        return
+    meta = {key: policy.get(key, 0) for key in ("version", *fields)}
+    contexts["composition_policy"] = copy.deepcopy(policy)
+    for sid, packet in contexts["sections"].items():
+        packet["composition_policy"] = copy.deepcopy(meta)
+        for child in contexts["subsections"][sid].values():
+            child["composition_policy"] = copy.deepcopy(meta)
+            child["writing_guidance"] = instructions(policy, "writing")
+    if changed_bounds:
+        from writing_length import apply_length_targets
+        target = next((child["writing_budget"]["paper_target_chars"]
+                       for children in contexts["subsections"].values() for child in children.values()
+                       if child.get("writing_budget")), 0)
+        apply_length_targets(plan, contexts, target)
+
+
 def editorial_targets(previous, packets):
     """Send frozen subsection shares and current prose size, never new allocations."""
     from writing_length import narrative_chars

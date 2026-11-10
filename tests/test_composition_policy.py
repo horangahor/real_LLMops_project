@@ -62,17 +62,20 @@ class CompositionPolicyTests(unittest.TestCase):
         self.assertTrue(writers)
         self.assertTrue(editors)
         self.assertTrue(all("공통 분량 상한" in s and p.get("writing_budget") for s, p in writers))
+        self.assertTrue(all("화살표" in s and "수식·코드·형식 표기" in s for s, _ in writers))
         self.assertEqual({p["workflow_stage"] for _, p in editors}, {"section", "paper"})
         for system, packet in editors:
             self.assertNotIn("writing_targets", packet)
             self.assertIn("공통 편집 분량 기준", system)
+            self.assertIn("화살표", system)
+            self.assertIn("수식·코드·형식 표기", system)
             self.assertIn("editing_targets", packet)
             self.assertNotIn("writing_budget", packet)
             for section in packet["editing_targets"].values():
-                self.assertEqual(section["max_section_chars"], 6000)
+                self.assertEqual(section["max_section_chars"], 8000)
                 for part in section["parts"].values():
                     self.assertIn("target_chars", part)
-                    self.assertEqual(part["max_chars"], 2000)
+                    self.assertEqual(part["max_chars"], 3000)
                     self.assertGreaterEqual(part["current_chars"], 0)
         self.assertFalse(any(i.get("validation_code") == "composition_length" and stage["level"] != "subsection"
             for stage in result["review_warnings"]["stages"] for i in stage["warnings"]))
@@ -116,7 +119,7 @@ class CompositionPolicyTests(unittest.TestCase):
                         self.assertIn("핵심 주장", child["writing_guidance"])
                         self.assertEqual(child["facts"], contexts["sections"][sid]["facts"])
                 self.assertLessEqual(sum(lengths), 30000)
-                self.assertTrue(all(length <= 1600 for length in lengths))
+                self.assertTrue(all(length <= 2400 for length in lengths))
                 self.assertTrue(all(p["editorial_guidance"] for p in contexts["sections"].values()))
 
     def test_invalid_tolerance_is_rejected(self):
